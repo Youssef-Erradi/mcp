@@ -467,19 +467,20 @@ These tools provide a full RAG pipeline: model management, vector store creation
 
 ### 3.8. SQL Execution Plan Analysis
 
-* **`explain-plan`**: Generate Oracle execution plans and receive a pre-formatted LLM prompt for tuning and explanation.
+* **`explain-plan`** generates an Oracle execution plan. The mode determines whether the target SQL runs.
 
-  **Modes:**
+  * `static` (default) uses `EXPLAIN PLAN FOR` to estimate the plan without running the target statement. Use this for DML and other supported statements.
+  * `dynamic` **executes the supplied query** and reads its plan with `DBMS_XPLAN.DISPLAY_CURSOR`. The first word after whitespace must be `SELECT`. Leading comments and `WITH` clauses are rejected.
 
-  * `static` — Uses `EXPLAIN PLAN` (estimated plan; does not run the SQL).
-  * `dynamic` — Uses `DBMS_XPLAN.DISPLAY_CURSOR` for the **actual** plan of a cursor.
+  Obtain explicit user approval before choosing dynamic mode. A `SELECT` can invoke functions with side effects, acquire locks, or consume significant resources. Use a database account with only the required privileges.
+
+  Remove the legacy `execute` parameter from requests. Dynamic requests with `execute=false` are rejected. Use `static` instead to avoid execution.
 
   **Inputs:**
 
   * `sql` (required): SQL query to analyze.
   * `mode` (static|dynamic, default: static)
-  * `execute` (boolean): Execute SQL to obtain a cursor in dynamic mode.
-  * `maxRows` (integer, default: 1): Limit rows fetched during execution.
+  * `maxRows` (integer, default: 1): Limit rows fetched in dynamic mode. This does not limit database work.
   * `xplanOptions` (string): Formatting options.
 
     * Default dynamic: `ALLSTATS LAST +PEEKED_BINDS +OUTLINE +PROJECTION`
@@ -488,7 +489,7 @@ These tools provide a full RAG pipeline: model management, vector store creation
   **Returns:**
 
   * `planText`: DBMS_XPLAN output.
-  * `llmPrompt`: A structured prompt for an LLM to explain + tune the plan.
+  * `mode` and `sql`: The selected mode and supplied SQL.
 
 ### 3.9. Admin and Runtime Configuration Tools
 
