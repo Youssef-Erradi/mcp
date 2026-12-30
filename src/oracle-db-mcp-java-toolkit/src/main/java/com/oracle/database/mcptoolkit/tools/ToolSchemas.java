@@ -192,9 +192,8 @@ public class ToolSchemas {
       "type": "object",
       "properties": {
         "sql":        { "type": "string", "description": "SQL to plan" },
-        "mode":       { "type": "string", "enum": ["static","dynamic"], "description": "static=EXPLAIN PLAN, dynamic=DISPLAY_CURSOR" },
+        "mode":       { "type": "string", "enum": ["static","dynamic"], "default": "static", "description": "Static estimates the plan without running the SQL. Dynamic executes the SELECT and requires explicit user approval. Queries can have side effects or acquire locks." },
         "maxRows":    { "type": "integer", "minimum": 1, "description": "When executing SELECT in dynamic mode, cap rows fetched" },
-        "execute":    { "type": "boolean", "description": "If true, actually run the SQL to collect runtime stats (A-Rows). Default: SELECT=true, DML/DDL=false" },
         "xplanOptions": {
           "type": "string",
           "description": "Override DBMS_XPLAN options, e.g. 'ALLSTATS LAST +PEEKED_BINDS +OUTLINE +PROJECTION'"

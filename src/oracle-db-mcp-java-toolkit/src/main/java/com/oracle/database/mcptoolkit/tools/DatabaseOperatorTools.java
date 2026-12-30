@@ -21,7 +21,6 @@ import java.util.*;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static com.oracle.database.mcptoolkit.Utils.*;
@@ -42,6 +41,7 @@ import static com.oracle.database.mcptoolkit.Utils.*;
  */
 public final class DatabaseOperatorTools {
 
+  private static final Pattern SELECT_VERB = Pattern.compile("^SELECT\\b", Pattern.CASE_INSENSITIVE);
   private static final OwnedTransactionRegistry TX = new OwnedTransactionRegistry(
           Duration.ofSeconds(LoadedConstants.DB_TRANSACTION_IDLE_TIMEOUT_SECONDS),
           Duration.ofSeconds(LoadedConstants.DB_TRANSACTION_MAX_LIFETIME_SECONDS),
@@ -484,8 +484,11 @@ public final class DatabaseOperatorTools {
          .title("Explain Plan (static or dynamic)")
          .description("""
             Returns an Oracle execution plan for the provided SQL.
-            mode: "static" (EXPLAIN PLAN) or "dynamic" (DISPLAY_CURSOR of the last execution in this session).
-            Response includes: planText (DBMS_XPLAN output) and llmPrompt (ready-to-use for the LLM).
+            Static mode uses EXPLAIN PLAN without running the target statement.
+            Dynamic mode executes the supplied SELECT. Obtain explicit user approval first.
+            A SELECT can invoke functions with side effects, acquire locks, or consume significant resources.
+            Use static mode for other supported statements or when execution is not approved.
+            Returns planText (DBMS_XPLAN output).
             
             You are an Oracle SQL performance expert. Explain the execution plan to the user in clear language and then provide prioritized, practical tuning advice.
             
@@ -494,137 +497,59 @@ public final class DatabaseOperatorTools {
             2) Point out potential bottlenecks (scans, sorts, joins, TEMP/PGA, cardinality mismatches if present).
             3) Give the top 3–5 tuning ideas with rationale (indexes, predicates, rewrites, stats/histograms, hints if appropriate).
             4) Mention any trade-offs or risks.
-            
-            Note to model:
-            If the sql is a dml operation and it was actually executed No permanent data changes were committed. When explaining the plan, mention this statement will be rolled back
           """)
          .inputSchema(jsonSchema(ToolSchemas.EXPLAIN_PLAN))
          .build())
       .callHandler((exchange, callReq) -> tryCall(() -> {
-        try (Connection c = openConnection(config, null)) {
-          final String sql = String.valueOf(callReq.arguments().get("sql"));
-          if (sql == null || sql.isBlank()) {
-            return new McpSchema.CallToolResult("Parameter 'sql' is required", true);
-          }
-          final String mode = String.valueOf(callReq.arguments().getOrDefault("mode", "static"))
-                  .toLowerCase(Locale.ROOT);
-          Boolean executeArg = null;
-          Object exObj = callReq.arguments().get("execute");
-          if (exObj != null) executeArg = Boolean.parseBoolean(String.valueOf(exObj));
+        var args = callReq.arguments();
+        if (!(args.get("sql") instanceof String sql) || sql.isBlank()) {
+          return new McpSchema.CallToolResult("Parameter 'sql' is required", true);
+        }
+        String mode = String.valueOf(args.getOrDefault("mode", "static")).toLowerCase(Locale.ROOT);
+        boolean dynamic = "dynamic".equals(mode);
+        // Older callers could request a plan without execution. Never silently run their SQL.
+        if (dynamic && args.containsKey("execute") && !Boolean.TRUE.equals(args.get("execute"))) {
+          return new McpSchema.CallToolResult(
+              "Dynamic mode executes the SELECT. Remove 'execute' and use static mode to avoid execution.", true);
+        }
 
+        try (Connection c = openConnection(config, null)) {
           Integer maxRows = null;
           try {
-            Object mr = callReq.arguments().get("maxRows");
+            Object mr = args.get("maxRows");
             if (mr != null) maxRows = Integer.parseInt(String.valueOf(mr));
           } catch (Exception ignored) {}
-           final String xplanOptions = Optional.ofNullable(callReq.arguments().get("xplanOptions"))
-                   .map(Object::toString).orElse(null);
-           var res = getExplainPlan(
-                   c,
-                   sql,
-                   "dynamic".equals(mode),
-                   maxRows,
-                   executeArg,
-                   xplanOptions
-           );
-           Map<String, Object> payload = new LinkedHashMap<>();
-           payload.put("mode", mode);
-           payload.put("sql", sql);
-           payload.put("planText", res.planText());
-
-           return McpSchema.CallToolResult.builder()
-                   .structuredContent(payload)
-                   .addTextContent(res.planText())
-                   .build();
+          String xplanOptions = Objects.toString(args.get("xplanOptions"), null);
+          String planText = getExplainPlan(c, sql, dynamic, maxRows, xplanOptions);
+          return McpSchema.CallToolResult.builder()
+              .structuredContent(Map.of("mode", mode, "sql", sql, "planText", planText))
+              .addTextContent(planText)
+              .build();
         }
       }))
     .build();
   }
 
-  /**
-   * Returns an execution plan (static or dynamic) for the given SQL and also produces
-   * an accompanying LLM prompt to explain and tune the plan.
-   * - static  → EXPLAIN PLAN (no execution, estimated plan only)
-   * - dynamic → DISPLAY_CURSOR (requires a real cursor; may lightly execute the SQL)
-   *
-   * @param c            JDBC connection
-   * @param sql          SQL to analyze
-   * @param dynamic      true = dynamic plan, false = static plan
-   * @param maxRows      limit when lightly executing SELECT (default = 1)
-   * @param execute      whether to execute or just parse (null = auto per SQL type)
-   * @param xplanOptions DBMS_XPLAN formatting options
-   */
-  static ExplainResult getExplainPlan(
-          Connection c,
-          String sql,
-          boolean dynamic,
-          Integer maxRows,
-          Boolean execute,
-          String xplanOptions
-  ) throws Exception {
-
+  static String getExplainPlan(Connection c, String sql, boolean dynamic, Integer maxRows,
+      String xplanOptions) throws SQLException {
     if (!dynamic) {
       try (Statement st = c.createStatement()) {
         st.executeUpdate("EXPLAIN PLAN FOR " + sql);
       }
-      String planText = readXplan(c, false, xplanOptions);
-      return new ExplainResult(planText);
-    }
-
-    // dynamic mode → prepare or execute depending on flags
-    runQueryLightweight(c, sql, maxRows, execute);
-
-    String planText = readXplan(c, true, xplanOptions);
-    return new ExplainResult(planText);
-  }
-
-  /**
-   * Prepare or execute a statement lightly so a cursor exists for DISPLAY_CURSOR.
-   * Handles SELECT, DML, and DDL safely.
-   *
-   * @param c open connection
-   * @param sql SQL text
-   * @param maxRows optional limit (applies to SELECT only)
-   * @param execute whether to actually execute (null = smart default)
-   */
-  private static void runQueryLightweight(Connection c, String sql, Integer maxRows, Boolean execute)
-          throws SQLException {
-
-    boolean isSelect = looksSelect(sql);
-    boolean doExecute = (execute != null) ? execute : isSelect; // smart default
-
-    if (!doExecute) {
-      // just parse (safe)
-      try (PreparedStatement ps = c.prepareStatement(sql)) { /* parse only */ }
-      return;
-    }
-
-    if (isSelect) {
+    } else {
+      // Oracle can implicitly commit DDL, so rollback cannot protect arbitrary SQL execution.
+      if (!SELECT_VERB.matcher(sql.stripLeading()).find()) {
+        throw new SQLException("Dynamic explain plans require SQL starting with SELECT. Use static mode for other statements.");
+      }
       try (PreparedStatement ps = c.prepareStatement(sql)) {
         ps.setMaxRows((maxRows != null && maxRows > 0) ? maxRows : 1);
         ps.setFetchSize(1);
         try (ResultSet rs = ps.executeQuery()) {
-          if (rs.next()) { /* first row only */ }
+          rs.next();
         }
       }
-      return;
     }
-
-    // DML/DDL: execute inside rollback-safe transaction (to minimise side effects)
-    boolean prevAutoCommit = c.getAutoCommit();
-    try {
-      c.setAutoCommit(false);
-
-      String execSql = injectGatherStatsHintAfterVerb(sql);
-      try (PreparedStatement ps = c.prepareStatement(execSql)) {
-        ps.execute();
-      }
-
-      c.rollback();
-    } finally {
-      c.setAutoCommit(prevAutoCommit);
-    }
-
+    return readXplan(c, dynamic, xplanOptions);
   }
 
   /** Read DBMS_XPLAN for either EXPLAIN PLAN or last cursor. */
@@ -634,66 +559,18 @@ public final class DatabaseOperatorTools {
             : "BASIC +OUTLINE +PROJECTION +ALIAS")
             : xplanOptions;
     final String q = dynamic
-            ? ("SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY_CURSOR(NULL, NULL, '" + opts + "'))")
-            : ("SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY(NULL, NULL, '" + opts + "'))");
+            ? "SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY_CURSOR(NULL, NULL, ?))"
+            : "SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY(NULL, NULL, ?))";
 
     StringBuilder sb = new StringBuilder();
-    try (Statement st = c.createStatement(); ResultSet rs = st.executeQuery(q)) {
-      while (rs.next()) sb.append(Objects.toString(rs.getString(1), "")).append('\n');
+    try (PreparedStatement ps = c.prepareStatement(q)) {
+      ps.setString(1, opts);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) sb.append(Objects.toString(rs.getString(1), "")).append('\n');
+      }
     }
     return sb.toString().trim();
   }
-
-  private static final Pattern DML_VERB =
-          Pattern.compile("^\\s*(?:--.*?$|/\\*.*?\\*/\\s*)*(UPDATE|DELETE|INSERT|MERGE)\\b",
-                  Pattern.CASE_INSENSITIVE | Pattern.DOTALL | Pattern.MULTILINE);
-
-  /** Injects "/*+ gather_plan_statistics +*\/" immediately after the first DML verb.
-   * - Preserves leading whitespace and comments
-   * - No-op if the SQL already contains the hint (case-insensitive)
-   * - Skips if not a DML statement (e.g., SELECT/BEGIN/DECLARE/ALTER/CREATE)
-   */
-  static String injectGatherStatsHintAfterVerb(String sql) {
-    if (sql == null) return null;
-    String s = sql.trim();
-    if (s.toLowerCase(Locale.ROOT).contains("gather_plan_statistics")) return sql;
-    String head = s.length() >= 16 ? s.substring(0, 16).toLowerCase(Locale.ROOT) : s.toLowerCase(Locale.ROOT);
-    if (head.startsWith("begin") || head.startsWith("declare") || isDdl(head)) {
-      return sql;
-    }
-    return injectAfterMatch(sql, DML_VERB, "/*+ gather_plan_statistics */", "gather_plan_statistics");
-  }
-
-  /**
-   * Injects a given string after the first match group found by the pattern,
-   * unless the SQL already contains the skip string (case-insensitive).
-   *
-   * @param sql SQL statement to operate on
-   * @param pattern Regex pattern with a capturing group for insertion point
-   * @param injection Text to inject
-   * @param skipIfContains Injection is skipped if this substring (case-insensitive) is present
-   * @return Modified SQL with the injection, or original if no changes made
-   */
-  private static String injectAfterMatch(
-          String sql, Pattern pattern, String injection, String skipIfContains
-  ) {
-    if (sql == null) return null;
-    String s = sql.trim();
-    if (s.toLowerCase(Locale.ROOT).contains(skipIfContains.toLowerCase(Locale.ROOT)))
-      return sql;
-    Matcher m = pattern.matcher(sql);
-    if (!m.find()) return sql;
-    int start = m.start(1), end = m.end(1);
-    String word = sql.substring(start, end);
-    StringBuilder out = new StringBuilder(sql.length() + injection.length() + 4);
-    out.append(sql, 0, start)
-            .append(word)
-            .append(" ").append(injection)
-            .append(sql.substring(end));
-    return out.toString();
-  }
-
-  private record ExplainResult(String planText) {}
 
   private static int execUpdate(Connection c, String sql) throws SQLException {
     try (Statement st = c.createStatement()) {
